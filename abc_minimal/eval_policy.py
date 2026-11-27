@@ -19,8 +19,10 @@ import torch
 from abc_minimal.config import (
     SimEvalConfig,
     validate_model_config,
+    validate_openpi_client_config,
     validate_vla_model_config,
 )
+from abc_minimal.openpi_policy import OpenPIClientPolicy
 from abc_minimal.policy import (
     DiTInferencePolicy,
     VLAInferencePolicy,
@@ -38,6 +40,8 @@ torch.set_float32_matmul_precision("high")
 # Config.
 
 ROOT = Path(__file__).resolve().parents[1]
+# Policies whose weights live in another process; they take no --checkpoint.
+REMOTE_POLICY_KINDS = ("openpi",)
 
 
 def require_mjwarp() -> None:
@@ -67,7 +71,12 @@ class RTCManager:
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._pending: concurrent.futures.Future[tuple[np.ndarray, float]] | None = None
 
-    def _action_prefix(self, actions: np.ndarray) -> np.ndarray:
+    def _action_prefix(self, actions: np.ndarray) -> np.ndarray | None:
+        if self.prefix_length <= 0:
+            # Unprefixed RTC: still overlapped with execution, just not
+            # conditioned. Falling through would slice executed[..., -0:, :],
+            # which is the whole chunk rather than nothing.
+            return None
         executed = np.asarray(actions[..., : self.execute_chunk_dim, :], dtype=np.float32)
         prefix = np.zeros(
             (*executed.shape[:-2], self.policy.chunk_length, self.policy.action_dim),
@@ -331,6 +340,8 @@ def checkpoint_sim_prompt(config: SimEvalConfig) -> str | None:
     off-distribution costs success silently, with no error to trace it to, so
     the map is read back rather than left to the docs.
     """
+    if config.policy in REMOTE_POLICY_KINDS or not Path(config.checkpoint).name:
+        return None  # served remotely: no local checkpoint, no sidecar
     sidecar = Path(config.checkpoint).with_suffix(".json")
     if not sidecar.exists():
         return None
@@ -359,9 +370,18 @@ def resolve_prompt(config: SimEvalConfig) -> str:
     if trained is not None:
         print(f"[prompt] {trained!r} (the prompt this checkpoint trained the task under)")
         return trained
-    from abc_minimal.sim_env import task_prompt
+    from abc_minimal.sim_env import task_prompt, task_spec
 
-    return task_prompt(config.task)
+    if config.policy == "openpi":
+        from abc_minimal.openpi_policy import ABC130K_PROMPTS
+
+        trained = ABC130K_PROMPTS.get(task_spec(config.task).name)
+        if trained is not None:
+            print(f"[prompt] {trained!r} (abc130k's prompt for this task)")
+            return trained
+    # abc's own checkpoints trained sim episodes under a "sim " prefix; the
+    # openpi checkpoints trained on real abc130k episodes, which never carry it.
+    return task_prompt(config.task, prefix=config.policy not in REMOTE_POLICY_KINDS)
 
 
 def resolve_output_dir(config: SimEvalConfig) -> str:
@@ -383,6 +403,7 @@ def _make_env(config: SimEvalConfig, camera_keys: tuple[str, ...]) -> SimTaskEnv
         prompt=config.prompt,
         camera_backend=config.camera_backend,
         gpu_id=config.gpu_id,
+        init_q=config.init_q,
     )
 
 
@@ -480,19 +501,28 @@ def build_summary(
     return summary
 
 
+def resolve_policy(config: SimEvalConfig, policy_kind: str) -> tuple[type, Any, list[str]]:
+    """The policy class, its model config, and that config's validation errors."""
+    if policy_kind == "vla":
+        return VLAInferencePolicy, config.vla_model, validate_vla_model_config(config.vla_model)
+    if policy_kind == "openpi":
+        return OpenPIClientPolicy, config.openpi, validate_openpi_client_config(config.openpi)
+    return DiTInferencePolicy, config.model, validate_model_config(config.model)
+
+
 def run_eval(config: SimEvalConfig) -> dict[str, Any]:
-    ckpt_path = Path(config.checkpoint).expanduser().resolve()
+    remote = config.policy in REMOTE_POLICY_KINDS
+    ckpt_path = (
+        Path(config.checkpoint).expanduser().resolve()
+        if config.checkpoint and not remote
+        else Path()
+    )
     policy_kind = (
         sniff_policy_kind(str(ckpt_path))
         if config.policy == "auto"
         else config.policy
     )
-    model_config = config.vla_model if policy_kind == "vla" else config.model
-    model_errors = (
-        validate_vla_model_config(config.vla_model)
-        if policy_kind == "vla"
-        else validate_model_config(config.model)
-    )
+    policy_cls, model_config, model_errors = resolve_policy(config, policy_kind)
     config_errors = (
         model_errors + validate_rtc_config(config) + validate_batched_config(config)
     )
@@ -508,7 +538,13 @@ def run_eval(config: SimEvalConfig) -> dict[str, Any]:
         output_dir=resolve_output_dir(config),
     )
     device = resolve_device(config.device, config.gpu_id)
-    policy_cls = VLAInferencePolicy if policy_kind == "vla" else DiTInferencePolicy
+    if remote:
+        print(
+            f"[{policy_kind}] served remotely: --checkpoint, --device, "
+            "--diffusion-steps, --fast-inference and --policy-seed are inert, and "
+            "the rollout is unprefixed (the server has no prefix conditioning)",
+            flush=True,
+        )
     policy = policy_cls(ckpt_path, config, device, model_config=model_config)
     prefix_length = resolve_prefix_length(
         config, policy.trained_max_prefix, model_config
@@ -578,6 +614,8 @@ def rollout_worlds(
             video_path = None
             t0 = time.perf_counter()
             seed = int(config.seed + world_index)
+            if config.reset_arm == "init":
+                env.forget_arm_state()
             try:
                 obs = env.reset(seed=seed, options=options)
             except RandomizationSamplingError:
@@ -593,6 +631,8 @@ def rollout_worlds(
                     seed = int(config.seed + world_index + 100_000)
                     print(f"world={world_index:03d} unplaceable seed, resampled -> {seed}")
                     obs = env.reset(seed=seed, options=options)
+            if hasattr(policy, "reset_episode"):
+                policy.reset_episode()
             if config.fast_inference and not fast_inference_ready:
                 warmup_rng = np.random.default_rng(config.policy_seed)
                 warmup_noise = sample_noise(warmup_rng)

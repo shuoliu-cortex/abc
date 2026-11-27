@@ -27,9 +27,9 @@ def task_spec(task: str) -> SimTaskSpec:
     return abc_sim.get_task_spec(task)
 
 
-def task_prompt(task: str) -> str:
+def task_prompt(task: str, prefix: bool = True) -> str:
     """Default prompt for a task: the sim prefix plus the task's own prompt."""
-    return SIM_PROMPT_PREFIX + task_spec(task).prompt
+    return (SIM_PROMPT_PREFIX if prefix else "") + task_spec(task).prompt
 
 
 class SimTaskEnv:
@@ -45,6 +45,7 @@ class SimTaskEnv:
         prompt: str,
         camera_backend: str = "mjwarp",
         gpu_id: int | None = None,
+        init_q: tuple[float, ...] = (),
     ):
         self.spec = task_spec(task)
         self.height = height
@@ -70,6 +71,7 @@ class SimTaskEnv:
             camera_gpu_id=gpu_id,
             camera_height=height,
             camera_width=width,
+            init_q=init_q,
         )
 
     def reset(self, seed: int, options: dict[str, Any] | None = None) -> dict[str, Any]:

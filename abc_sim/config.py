@@ -137,9 +137,30 @@ def get_i2rt_sim_config() -> RobotSystemConfig:
         robot.follower.use_sim = True
     init_q_json = os.environ.get("DEPLOY_INIT_Q")
     if init_q_json:
-        init_q = json.loads(init_q_json)
-        robot_names = list(config.robots.keys())
-        dof = len(init_q) // len(robot_names)
-        for i, name in enumerate(robot_names):
-            config.robots[name].init_q = list(init_q[i * dof : (i + 1) * dof])
+        apply_init_q(config, json.loads(init_q_json))
     return config
+
+
+def apply_init_q(config: RobotSystemConfig, init_q) -> None:
+    """Override every robot's starting pose, in place.
+
+    Takes one arm's worth of values, applied to every robot, or one block per
+    robot concatenated in ``config.robots`` order. Each block is ``[6 joint
+    angles, gripper]`` with the gripper normalized (0 closed, 1 open).
+    """
+    values = [float(v) for v in init_q]
+    if not values:
+        return
+    names = list(config.robots)
+    dof = len(config.robots[names[0]].init_q)
+    if len(values) == dof:
+        blocks = [values] * len(names)
+    elif len(values) == dof * len(names):
+        blocks = [values[i * dof : (i + 1) * dof] for i in range(len(names))]
+    else:
+        raise ValueError(
+            f"init_q has {len(values)} values; expected {dof} (applied to every "
+            f"arm) or {dof * len(names)} (one block per arm, in order {names})"
+        )
+    for name, block in zip(names, blocks, strict=True):
+        config.robots[name].init_q = list(block)

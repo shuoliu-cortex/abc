@@ -255,11 +255,82 @@ class VLAModelConfig:
 
 
 @dataclass
+class OpenPIClientConfig:
+    """An openpi policy server (``openpi/scripts/serve_policy.py``) serving an EEF policy.
+
+    Built for ``pi05_yam_abc`` (``LeRobotYamAbcDataConfig``): the server owns the
+    checkpoint, its normalization and the relative<->absolute EEF transforms, and
+    speaks in absolute flange poses in each arm's i2rt base frame. The client
+    converts abc's 14-D joint state to that 20-D EEF state with ``yam_fk`` (the
+    FK the dataset labels were made with) and IKs the returned poses back to
+    joints, so the rollout loop still sees a 14-D joint policy.
+    """
+
+    host: str = "localhost"
+    port: int = 8000
+    api_key: str | None = None
+
+    camera_keys: tuple[str, ...] = ("top", "left", "right")
+    camera_map: tuple[tuple[str, str], ...] = (
+        ("top", "top"),
+        ("left", "left_wrist"),
+        ("right", "right_wrist"),
+    )
+    """abc camera key -> the image key ``YamAbcInputs`` reads, as pairs."""
+
+    state_dim: int = 14
+    action_dim: int = 14
+    chunk_length: int = 30
+    """The checkpoint's action_horizon (pi05_yam_abc trains with 30)."""
+
+    gripper_mode: Literal["raw", "hysteresis"] = "raw"
+    """"raw" sends the policy's aperture as the finger position target.
+    "hysteresis" latches a grasp: once the command drops below
+    gripper_close_below the fingers are driven fully closed (full squeeze) and
+    stay closed until the command rises above gripper_open_above. abc130k's
+    real gripper holds a bottle with the command only ~0.05 below the blocked
+    aperture; sim bottles block the fingers narrower than the "hold" values the
+    policy learned, so a raw hold command can sit above the bottle and drop it."""
+    gripper_close_below: float = 0.6
+    gripper_open_above: float = 0.85
+
+    ik_iterations: int = 50
+    """Damped-least-squares iterations per pose, warm-started from the previous step."""
+    ik_damping: float = 1e-3
+    ik_rotation_weight: float = 0.1
+    """Metres of position error one radian of orientation error is worth."""
+    ik_tolerance: float = 1e-4
+    """Stop iterating once the weighted pose error is below this (metres)."""
+    ik_max_iteration_step: float = 0.1
+    """Trust region: no joint moves more than this (rad) in one IK iteration, so
+    the solver walks from its seed instead of hopping to another IK branch."""
+    joint_step_limit: tuple[float, ...] = (0.08, 0.15, 0.25, 0.18, 0.10, 0.10)
+    """Max change per control step (rad, joints 1-6) of the commanded joints.
+    Just above abc130k's real p99.9 (0.067, 0.12, 0.21, 0.15, 0.079, 0.081), so
+    it only clips branch flips and singular blow-ups. Empty disables it."""
+    wrist_r_soft: float = 0.06
+    """Soft floor on the wrist centre's (link4 origin) distance from joint1's
+    axis, metres. Below it the IK trades pose accuracy for pushing the wrist back
+    out, so a drifting target cannot park the arm in the shoulder singularity
+    (wrist over the base, where any lateral move is a large joint1 swing). 0.06
+    is about the 5th percentile of abc130k's real left arm (p1 39 mm, median
+    192 mm), so in-distribution motion is untouched."""
+    wrist_barrier_weight: float = 3.0
+    """Weight of that floor against position error (1 = a metre of wrist
+    intrusion costs as much as a metre of EEF error). 0 disables it."""
+
+    def camera_fields(self) -> dict[str, str]:
+        return dict(self.camera_map)
+
+
+@dataclass
 class SimEvalConfig:
     """MuJoCo-Warp sim evaluation, defaulting to the put-bottles task."""
     checkpoint: str
-    # "auto" identifies DiT vs VLA from checkpoint tensor keys.
-    policy: Literal["auto", "dit", "vla"] = "auto"
+    # "auto" identifies DiT vs VLA from checkpoint tensor keys. "openpi" has no
+    # local checkpoint to sniff, so it is named explicitly and ignores
+    # --checkpoint; the weights live in the server at --openpi.host:port.
+    policy: Literal["auto", "dit", "vla", "openpi"] = "auto"
     task: str = "put_plastic_bottles_in_bin"  # any abc_sim task name, alias, or prompt
     norm_stats_path: str | None = None
     output_dir: str | None = None  # None resolves to $REPO/outputs/sim_eval_<task>.
@@ -275,6 +346,15 @@ class SimEvalConfig:
     device: str = "auto"
     gpu_id: int | None = None
     camera_backend: Literal["mjwarp", "mujoco", "blender"] = "mjwarp"  # "mujoco" is the CPU/macOS fallback
+    init_q: tuple[float, ...] = ()
+    """Starting arm pose; empty keeps abc_sim's own (abc_sim/config.py). Give 7
+    values ([6 joints, gripper 0 closed..1 open]) for both arms, or 14 (left
+    then right)."""
+    reset_arm: Literal["carry", "init"] = "carry"
+    """Where each sequential episode's arms start. "carry" (the published
+    numbers' setting) keeps the previous episode's final pose; "init" resets to
+    init_q every episode, so one episode ending in an odd pose cannot hand it to
+    the next. Batched worlds always start from init_q."""
     parallel_worlds: int = 0  # >0: step this many worlds together in MJWarp physics; 0: one CPU MuJoCo world at a time
     randomization: str | None = None  # JSON reset request for the task randomizer, applied to every world
     fast_inference: bool = True
@@ -293,6 +373,7 @@ class SimEvalConfig:
     clip: ClipConfig = field(default_factory=ClipConfig)
     model: DiTConfig = field(default_factory=DiTConfig)
     vla_model: VLAModelConfig = field(default_factory=VLAModelConfig)
+    openpi: OpenPIClientConfig = field(default_factory=OpenPIClientConfig)
 
 
 @dataclass
@@ -485,6 +566,29 @@ def validate_vla_model_config(model: VLAModelConfig) -> list[str]:
         errors.append("Gemma SigLIP image_size must be divisible by patch size 14")
     if not -34 <= backbone.feature_layer < 34:
         errors.append("feature_layer must resolve to one of the 34 Gemma 3 4B blocks")
+    return errors
+
+
+def validate_openpi_client_config(model: OpenPIClientConfig) -> list[str]:
+    """Return a list of openpi-client config errors (empty if valid)."""
+    errors = []
+    if (model.state_dim, model.action_dim) != (14, 14):
+        errors.append(
+            "the openpi client drives the bimanual YAM: state_dim and action_dim "
+            "must be 14 (2 x [6 joints, gripper])"
+        )
+    if model.chunk_length <= 0 or model.ik_iterations <= 0:
+        errors.append("openpi chunk_length and ik_iterations must be positive")
+    if not model.camera_keys:
+        errors.append("openpi camera_keys must be non-empty")
+    if not 0.0 <= model.gripper_close_below < model.gripper_open_above <= 1.0:
+        errors.append(
+            "openpi gripper thresholds need 0 <= gripper_close_below < "
+            "gripper_open_above <= 1"
+        )
+    missing = [cam for cam in model.camera_keys if cam not in model.camera_fields()]
+    if missing:
+        errors.append(f"openpi camera_map has no image key for camera(s) {missing}")
     return errors
 
 

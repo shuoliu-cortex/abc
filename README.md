@@ -274,6 +274,35 @@ Any catalogue task is selected by name with `--task`. The task list, eval
 flags, prompt defaults, and the released checkpoints' expected numbers are all
 documented in the [abc_sim README](abc_sim/README.md#sim-eval).
 
+### Evaluating openpi EEF checkpoints
+
+An [openpi](https://github.com/Physical-Intelligence/openpi) pi0.5 checkpoint
+trained with `LeRobotYamAbcDataConfig` (e.g. `pi05_yam_abc`) runs on these
+tasks through openpi's own websocket policy server. That policy speaks in
+end-effector poses — per arm, the i2rt flange pose in its own base frame plus the
+gripper aperture — so `abc_minimal/openpi_policy.py` converts abc's joint state
+with [`yam_fk`](https://github.com/shuoliu-cortex/yam_fk) (the FK the
+abc130k-eef labels were made with) and solves IK on the returned poses. Install
+it once:
+
+```bash
+uv pip install 'yam-fk @ git+ssh://git@github.com/shuoliu-cortex/yam_fk.git@v0.1.0'
+```
+
+```bash
+# In the openpi repo, on the inference machine.
+uv run scripts/serve_policy.py --port 8000 policy:checkpoint \
+    --policy.config=pi05_yam_abc --policy.dir=checkpoints/pi05_yam_abc/<exp>/<step>
+
+uv run eval_policy.py --checkpoint "" --policy openpi \
+    --openpi.host <server-ip> --openpi.port 8000 --num-worlds 20
+```
+
+The prompt defaults to the task's own, without the `"sim "` prefix abc's sim
+episodes carry, since abc130k's real episodes never had it. The server has no
+prefix conditioning and draws its own noise, so rollouts are unprefixed and
+`--policy-seed` does not make them reproducible.
+
 ## Real-robot deployment
 
 The deployment stack, including RTC, teleoperation, and recording, is

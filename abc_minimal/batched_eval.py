@@ -51,6 +51,7 @@ def make_batched_env(config: SimEvalConfig) -> BatchedWarpYAMEnv:
         camera_height=config.camera_height,
         camera_width=config.camera_width,
         camera_gpu_id=config.gpu_id,
+        init_q=config.init_q,
     )
 
 
@@ -112,6 +113,8 @@ def rollout_batched_worlds(
             batch = range(batch_start, batch_start + n)
             t0 = time.perf_counter()
             obs = env.reset([int(config.seed + i) for i in batch], options)
+            if hasattr(policy, "reset_episode"):
+                policy.reset_episode()
             missing = [name for name in camera_keys if name not in obs["images"]]
             if missing:
                 raise ValueError(

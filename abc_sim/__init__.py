@@ -136,6 +136,7 @@ def make_env(
     enable_task_randomizer: bool = True,
     max_episode_steps: int | None = None,
     terminate_on_success: bool = False,
+    init_q=None,
     **kwargs,
 ) -> "MuJoCoYAMEnv":
     """Create a MuJoCo YAM bimanual environment.
@@ -148,6 +149,8 @@ def make_env(
         chunk_dim: Number of timesteps per action chunk.
         wrist_fov: Vertical field-of-view in degrees for the wrist cameras
             ("left" and "right"). Default 58 matches the real D405 mounting.
+        init_q: Optional starting arm pose overriding the config's: 7 values
+            ([6 joints, gripper 0..1]) applied to both arms, or 14 (left, right).
         scene_xml: Optional explicit XML file path for standard scene tasks.
         scene_xml_string: Optional in-memory XML override for standard scene
             tasks. Mutually exclusive with ``scene_xml``.
@@ -167,7 +170,7 @@ def make_env(
     """
     import mujoco
 
-    from abc_sim.config import get_i2rt_sim_config
+    from abc_sim.config import apply_init_q, get_i2rt_sim_config
     from abc_sim.env import MuJoCoYAMEnv
     from abc_sim.task_registry import (
         get_task_physics_defaults,
@@ -211,6 +214,8 @@ def make_env(
             raise ValueError("scene_xml overrides are not supported for task='inhand_transfer'")
 
         config = get_i2rt_sim_config()
+        if init_q:
+            apply_init_q(config, init_q)
         seed = kwargs.pop("seed", None)
         rng = _np.random.default_rng(seed)
 
@@ -276,6 +281,8 @@ def make_env(
         scene_xml_path = tmp_scene_xml_path
 
     config = get_i2rt_sim_config()
+    if init_q:
+        apply_init_q(config, init_q)
     physics_kwargs = {
         **kwargs,
         **get_task_physics_defaults(env_task),

@@ -15,3 +15,5 @@ wandb/
 # Robot recordings, review videos, and exports (deploy/).
 data/
 .python-version
+
+abc_sim/models_linear
